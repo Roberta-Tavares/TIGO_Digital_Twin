@@ -52,3 +52,6 @@ qtcreator-*
 *.onnx
 *.weights
 
+
+# Resultados das execuções (CSVs, frames e relatórios gerados localmente)
+resultados/

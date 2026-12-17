@@ -12,25 +12,40 @@ percepção semântica do YOLO:
   4. Resiliência: se o YOLO ou a câmera RGB não estiverem disponíveis, o nó navega perfeitamente
      com Gap Following métrico puro, sem travar nem parar o robô.
 
+Revisão v3 (2026-12-09) – ver docs/YOLO_DEPTH_GAP.md, seção 7:
+  - FOV horizontal lido do camera_info (antes: 87 graus fixos; a câmera simulada tem 60 graus).
+  - Margens por classe com os nomes reais do COCO ('dining table', não 'table'; 'box' não existe).
+  - Só classes plausíveis em ambiente interno alteram a navegação (filtra falsos positivos como
+    'stop sign' / 'traffic light'); todas as detecções continuam sendo registradas.
+  - Publica /yolo/annotated (sensor_msgs/Image) para ver o que o robô "vê" dentro do Gazebo.
+  - Registra deteccoes.csv, controle.csv, frames anotados e resumo.json em --log-dir.
+
 Tópicos ROS 2:
   - Profundidade: /ascamera_hp60c/camera_publisher/depth0/image_raw (sensor_msgs/Image)
   - RGB:          /ascamera_hp60c/camera_publisher/rgb0/image_raw (sensor_msgs/Image)
   - Pose:         /world/{GZ_WORLD_NAME}/pose/info (tf2_msgs/TFMessage)
   - Comandos:     /cmd_vel (geometry_msgs/Twist)
+  - Camera info:  /ascamera_hp60c/camera_publisher/depth0/camera_info (sensor_msgs/CameraInfo)
+  - Saída visual: /yolo/annotated (sensor_msgs/Image, bgr8)
 """
 
 import argparse
+import array
+import csv
+import json
 import math
 import os
 import sys
 import threading
 import time
+from datetime import datetime
 
 import cv2
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from geometry_msgs.msg import Twist
 from tf2_msgs.msg import TFMessage
 
@@ -46,22 +61,37 @@ except ImportError:
 # Detector YOLO Modular
 # ============================================================================
 class DetectorYOLO:
-    def __init__(self, model_name='yolov8n.pt', conf_thresh=0.35, logger=None):
+    # Margens de segurança adicionais (m) usando os NOMES REAIS das classes do COCO
+    # (o YOLOv8 pré-treinado só conhece estas 80 classes). Só as classes deste dicionário
+    # alteram a navegação; as demais são registradas mas ignoradas pelo controlador.
+    MARGENS_CLASSE = {
+        'person':        0.40,   # prioridade máxima: pedestres
+        'dog':           0.35,
+        'cat':           0.30,
+        'chair':         0.25,
+        'couch':         0.35,
+        'bench':         0.30,
+        'dining table':  0.30,
+        'bed':           0.30,
+        'potted plant':  0.20,
+        'suitcase':      0.20,
+        'backpack':      0.15,
+        'bottle':        0.15,
+        'tv':            0.20,
+        'refrigerator':  0.25,
+        'toilet':        0.20,
+        'bicycle':       0.35,
+    }
+    MARGEM_PADRAO = 0.20         # usada só com --todas-classes
+
+    def __init__(self, model_name='yolov8n.pt', conf_thresh=0.35, imgsz=320,
+                 todas_classes=False, logger=None):
         self.logger = logger
         self.conf_thresh = conf_thresh
+        self.imgsz = imgsz
+        self.todas_classes = todas_classes
         self.modelo = None
         self.ativo = False
-
-        # Margens de segurança adicionais em metros para inflação no perfil
-        self.margens_classe = {
-            'person': 0.40,
-            'chair': 0.25,
-            'table': 0.30,
-            'couch': 0.35,
-            'bottle': 0.15,
-            'box': 0.25,
-            'default': 0.20
-        }
 
         if ULTRALYTICS_DISPONIVEL:
             try:
@@ -70,7 +100,7 @@ class DetectorYOLO:
                 self.modelo = YOLO(model_name)
                 self.ativo = True
                 if self.logger:
-                    self.logger.info("[YOLO] Modelo YOLO carregado com sucesso!")
+                    self.logger.info(f"[YOLO] Modelo carregado (imgsz={imgsz}, conf>={conf_thresh}).")
             except Exception as e:
                 if self.logger:
                     self.logger.warn(f"[YOLO] Não foi possível carregar '{model_name}': {e}. "
@@ -80,15 +110,21 @@ class DetectorYOLO:
                 self.logger.warn("[YOLO] 'ultralytics' não encontrado. Para habilitar YOLO: "
                                  "'pip install ultralytics'. Continuando com Gap Following métrico puro.")
 
+    def classe_relevante(self, classe):
+        return self.todas_classes or classe in self.MARGENS_CLASSE
+
     def obter_margem(self, classe):
-        return self.margens_classe.get(classe.lower(), self.margens_classe['default'])
+        return self.MARGENS_CLASSE.get(classe, self.MARGEM_PADRAO)
 
     def detectar(self, frame_bgr):
+        """Retorna (lista_de_deteccoes, latencia_ms)."""
         if not self.ativo or self.modelo is None or frame_bgr is None:
-            return []
+            return [], 0.0
 
         try:
-            resultados = self.modelo(frame_bgr, verbose=False, conf=self.conf_thresh, imgsz=320)
+            t0 = time.perf_counter()
+            resultados = self.modelo(frame_bgr, verbose=False, conf=self.conf_thresh, imgsz=self.imgsz)
+            latencia_ms = (time.perf_counter() - t0) * 1000.0
             deteccoes = []
             for r in resultados:
                 for box in r.boxes:
@@ -100,24 +136,140 @@ class DetectorYOLO:
                         'box': (int(x1), int(y1), int(x2), int(y2)),
                         'class': cls_name,
                         'conf': conf,
-                        'margin_m': self.obter_margem(cls_name)
+                        'margin_m': self.obter_margem(cls_name),
+                        'relevante': self.classe_relevante(cls_name),
                     })
-            return deteccoes
+            return deteccoes, latencia_ms
         except Exception:
-            return []
+            return [], 0.0
+
+
+# ============================================================================
+# Registro de Resultados (CSV + frames anotados + resumo)
+# ============================================================================
+class RegistradorResultados:
+    """Grava os dados de cada execução para análise posterior (scripts/avaliar_resultados.py).
+
+    Arquivos em <log_dir>/:
+      deteccoes.csv  – uma linha por objeto detectado (por frame de profundidade processado)
+      controle.csv   – uma linha por ciclo de controle (estado, distâncias, comandos, latência)
+      frames/        – imagens anotadas (no máximo 1 por segundo, só quando há detecções)
+      metadados.json – configuração usada na execução
+      resumo.json    – estatísticas agregadas, escrito ao encerrar o nó
+    """
+
+    def __init__(self, log_dir, metadados):
+        self.dir = log_dir
+        os.makedirs(os.path.join(log_dir, 'frames'), exist_ok=True)
+        self.t0 = time.time()
+        self.ultimo_frame_salvo = 0.0
+        self.n_frames_salvos = 0
+        self.classes_ja_vistas = set()
+        self.contagem_classes = {}
+        self.soma_conf_classes = {}
+        self.latencias_ms = []
+        self.n_ciclos = 0
+        self.lock = threading.Lock()
+
+        with open(os.path.join(log_dir, 'metadados.json'), 'w') as f:
+            json.dump(metadados, f, indent=2, ensure_ascii=False)
+
+        self.f_det = open(os.path.join(log_dir, 'deteccoes.csv'), 'w', newline='')
+        self.w_det = csv.writer(self.f_det)
+        self.w_det.writerow(['t_epoch', 't_rel', 'classe', 'conf', 'dist_z_m', 'angulo_graus',
+                             'x1', 'y1', 'x2', 'y2', 'usada_na_navegacao', 'margem_m'])
+
+        self.f_ctl = open(os.path.join(log_dir, 'controle.csv'), 'w', newline='')
+        self.w_ctl = csv.writer(self.f_ctl)
+        self.w_ctl.writerow(['t_epoch', 't_rel', 'estado', 'dist_frontal_m', 'vx', 'wz',
+                             'n_deteccoes', 'n_usadas', 'n_criticos', 'latencia_yolo_ms', 'fov_graus'])
+
+    def registrar_latencia(self, latencia_ms):
+        if latencia_ms > 0.0:
+            with self.lock:
+                self.latencias_ms.append(latencia_ms)
+
+    def registrar_ciclo(self, estado, dist_frontal, vx, wz, objetos, n_criticos, latencia_ms, fov_rad):
+        agora = time.time()
+        t_rel = agora - self.t0
+        for o in objetos:
+            x1, y1, x2, y2 = o['box']
+            self.w_det.writerow([f"{agora:.3f}", f"{t_rel:.3f}", o['class'], f"{o['conf']:.3f}",
+                                 f"{o['dist_z']:.3f}", f"{math.degrees(o['angulo']):.2f}",
+                                 x1, y1, x2, y2, int(o['relevante']), f"{o['margin_m']:.2f}"])
+            self.contagem_classes[o['class']] = self.contagem_classes.get(o['class'], 0) + 1
+            self.soma_conf_classes[o['class']] = self.soma_conf_classes.get(o['class'], 0.0) + o['conf']
+        self.w_ctl.writerow([f"{agora:.3f}", f"{t_rel:.3f}", estado,
+                             '' if dist_frontal is None else f"{dist_frontal:.3f}",
+                             f"{vx:.3f}", f"{wz:.3f}", len(objetos),
+                             sum(1 for o in objetos if o['relevante']), n_criticos,
+                             f"{latencia_ms:.1f}", f"{math.degrees(fov_rad):.2f}"])
+        self.n_ciclos += 1
+        if self.n_ciclos % 50 == 0:
+            self.f_det.flush()
+            self.f_ctl.flush()
+
+    def talvez_salvar_frame(self, imagem, objetos):
+        """Salva um frame anotado se houver detecções (máx. 1/s) ou se apareceu uma classe nova."""
+        if imagem is None or not objetos:
+            return
+        agora = time.time()
+        classes = {o['class'] for o in objetos}
+        classe_nova = bool(classes - self.classes_ja_vistas)
+        if not classe_nova and agora - self.ultimo_frame_salvo < 1.0:
+            return
+        self.classes_ja_vistas |= classes
+        nome = f"{agora - self.t0:07.2f}s_" + '-'.join(sorted(c.replace(' ', '_') for c in classes)) + '.jpg'
+        cv2.imwrite(os.path.join(self.dir, 'frames', nome), imagem)
+        self.ultimo_frame_salvo = agora
+        self.n_frames_salvos += 1
+
+    def fechar(self, extra=None):
+        with self.lock:
+            lat = np.array(self.latencias_ms) if self.latencias_ms else np.array([0.0])
+        resumo = {
+            'duracao_s': round(time.time() - self.t0, 2),
+            'ciclos_controle': self.n_ciclos,
+            'frames_salvos': self.n_frames_salvos,
+            'inferencias_yolo': len(self.latencias_ms),
+            'latencia_yolo_ms': {
+                'media': round(float(lat.mean()), 2),
+                'p50': round(float(np.percentile(lat, 50)), 2),
+                'p95': round(float(np.percentile(lat, 95)), 2),
+                'max': round(float(lat.max()), 2),
+            },
+            'deteccoes_por_classe': {
+                c: {'n': n, 'conf_media': round(self.soma_conf_classes[c] / n, 3)}
+                for c, n in sorted(self.contagem_classes.items(), key=lambda kv: -kv[1])
+            },
+        }
+        if extra:
+            resumo.update(extra)
+        with open(os.path.join(self.dir, 'resumo.json'), 'w') as f:
+            json.dump(resumo, f, indent=2, ensure_ascii=False)
+        self.f_det.close()
+        self.f_ctl.close()
+        return resumo
 
 
 # ============================================================================
 # Nó Principal: YoloDepthGap
 # ============================================================================
 class YoloDepthGap(Node):
-    def __init__(self, model_name='yolov8n.pt', conf_thresh=0.35, show_gui=False):
+    def __init__(self, model_name='yolov8n.pt', conf_thresh=0.35, show_gui=False,
+                 imgsz=320, fov_graus=60.0, todas_classes=False, log_dir=None, hz_anotada=10.0):
         super().__init__('yolo_depth_gap')
 
         self.depth_topic = '/ascamera_hp60c/camera_publisher/depth0/image_raw'
         self.rgb_topic   = '/ascamera_hp60c/camera_publisher/rgb0/image_raw'
         self.cmd_topic   = '/cmd_vel'
+        # camera_info da câmera RGB (mesma pose e mesmo FOV da de profundidade no SDF).
+        # O camera_info da câmera de PROFUNDIDADE no Gazebo Fortress vem com intrínsecos
+        # inconsistentes (fx=277, cx=160 para uma imagem de 640 px), então não é usado.
+        self.info_topic  = '/ascamera_hp60c/camera_publisher/rgb0/camera_info'
+        self.anotada_topic = '/yolo/annotated'
         world_name       = os.environ.get('GZ_WORLD_NAME') or 'lacea_world'
+        self.world_name  = world_name
         self.show_gui = show_gui
         if self.show_gui and os.environ.get('DISPLAY') is None:
             self.get_logger().warn("[GUI] A variável DISPLAY não está definida. Janela gráfica desabilitada.")
@@ -125,7 +277,9 @@ class YoloDepthGap(Node):
         elif self.show_gui:
             self.get_logger().info("[GUI] Janela gráfica ativada! Pressione a janela do OpenCV para visualizar.")
 
-        self.detector = DetectorYOLO(model_name=model_name, conf_thresh=conf_thresh, logger=self.get_logger())
+        self.detector = DetectorYOLO(model_name=model_name, conf_thresh=conf_thresh, imgsz=imgsz,
+                                     todas_classes=todas_classes, logger=self.get_logger())
+        self.ultima_latencia_ms = 0.0
 
         # Thread dedicada para inferência YOLO assíncrona (não bloqueia o controle)
         self.yolo_lock = threading.Lock()
@@ -146,7 +300,15 @@ class YoloDepthGap(Node):
         self.pose_subscription = self.create_subscription(
             TFMessage, f'/world/{world_name}/pose/info', self.pose_callback, 10
         )
+        self.info_subscription = self.create_subscription(
+            CameraInfo, self.info_topic, self.camera_info_callback, 10
+        )
         self.cmd_pub = self.create_publisher(Twist, self.cmd_topic, 10)
+        # Imagem anotada (caixas + Z + margens + gap). O run_bridge.sh a leva ao Gazebo,
+        # onde o painel "ImageDisplay" do mundo worlds/yolo_semantic.sdf a exibe.
+        self.anotada_pub = self.create_publisher(Image, self.anotada_topic, 5)
+        self.periodo_anotada = 1.0 / hz_anotada if hz_anotada > 0 else float('inf')
+        self.ultima_anotada = 0.0
 
         # Watchdog
         self.watchdog = self.create_timer(0.1, self.sensor_watchdog)
@@ -164,7 +326,11 @@ class YoloDepthGap(Node):
 
         self.W_LARG               = 0.40
         self.W_PROF               = 0.60
-        self.FOV_H                = math.radians(87.0)
+        # FOV horizontal: começa com o valor da câmera simulada (urdf/tigo.sdf: 1.047 rad = 60 graus)
+        # e é substituído pelo valor calculado do camera_info (camera_info_callback).
+        # Antes era 87 graus fixos (HP60C real), o que distorcia ângulos e margens no Gazebo.
+        self.FOV_H                = math.radians(fov_graus)
+        self.fov_calibrado        = False
 
         # Parâmetros Semânticos
         self.DIST_AVISO_SEMANTICO = 2.5    # Distância máxima de influência semântica (m)
@@ -194,8 +360,32 @@ class YoloDepthGap(Node):
         self.latest_rgb_time      = 0.0
         self.deteccoes_atuais     = []
 
+        # Último comando e gap escolhido (para a imagem anotada e o registro)
+        self.ultimo_vx            = 0.0
+        self.ultimo_wz            = 0.0
+        self.gap_escolhido        = None
+        self.colunas_infladas     = []
+
+        # Registro de resultados
+        self.registrador = None
+        if log_dir:
+            self.registrador = RegistradorResultados(log_dir, {
+                'inicio': datetime.now().isoformat(timespec='seconds'),
+                'mundo': world_name,
+                'modelo': model_name,
+                'conf_min': conf_thresh,
+                'imgsz': imgsz,
+                'todas_classes': todas_classes,
+                'fov_inicial_graus': fov_graus,
+                'margens_classe_m': DetectorYOLO.MARGENS_CLASSE,
+                'dist_aviso_semantico_m': self.DIST_AVISO_SEMANTICO,
+                'dist_critica_semantica_m': self.DIST_CRITICA_SEMANTICA,
+                'yolo_ativo': self.detector.ativo,
+            })
+            self.get_logger().info(f"[LOG] Registrando resultados em: {log_dir}")
+
         self.get_logger().info("=============================================================")
-        self.get_logger().info("  TIGO - YOLO + Profundidade + Desvio Semântico (v2.0)       ")
+        self.get_logger().info("  TIGO - YOLO + Profundidade + Desvio Semântico (v3.0)       ")
         self.get_logger().info(f"  Dist Obstáculo={self.DIST_OBSTACULO}m | Min Gap={self.LARGURA_ROBO_PX}px")
         self.get_logger().info(f"  GUI: {'Ativada' if self.show_gui else 'Desativada (Modo Terminal)'}")
         self.get_logger().info("=============================================================")
@@ -208,6 +398,8 @@ class YoloDepthGap(Node):
         msg.linear.x  = float(vx)
         msg.linear.y  = float(vy)
         msg.angular.z = float(wz)
+        self.ultimo_vx = float(vx)
+        self.ultimo_wz = float(wz)
         if rclpy.ok():
             self.cmd_pub.publish(msg)
 
@@ -250,14 +442,16 @@ class YoloDepthGap(Node):
             with self.yolo_lock:
                 frame = None if self.rgb_para_inferencia is None else self.rgb_para_inferencia.copy()
 
-            if frame is None:
+            if frame is None or not self.thread_yolo_ativa:
                 continue
 
-            # Roda inferência rápida (22ms @ 320x320)
-            deteccoes = self.detector.detectar(frame)
+            deteccoes, latencia_ms = self.detector.detectar(frame)
 
             with self.yolo_lock:
                 self.ultimas_deteccoes = deteccoes
+                self.ultima_latencia_ms = latencia_ms
+            if self.registrador:
+                self.registrador.registrar_latencia(latencia_ms)
 
     # ------------------------------------------------------------------
     # Conversão de Imagens ROS (Compatível com NumPy 1.x e 2.x)
@@ -316,6 +510,31 @@ class YoloDepthGap(Node):
             self.novo_rgb_evento.set()
         except Exception:
             pass
+
+    def camera_info_callback(self, msg):
+        """FOV_H = 2 * atan(largura / (2 * fx)), onde fx = K[0] (distância focal em pixels)."""
+        fx = float(msg.k[0])
+        cx = float(msg.k[2])
+        if fx <= 0.0 or msg.width == 0:
+            return
+        # Validação: o ponto principal (cx) precisa estar perto do centro da imagem;
+        # caso contrário a matriz K não corresponde à resolução publicada e é descartada.
+        if abs(cx - msg.width / 2.0) > 0.1 * msg.width:
+            if not getattr(self, '_aviso_info_invalido', False):
+                self.get_logger().warn(
+                    f"[CAMERA] camera_info inconsistente (cx={cx:.0f} para largura {msg.width}px); "
+                    f"mantendo FOV={math.degrees(self.FOV_H):.1f} graus."
+                )
+                self._aviso_info_invalido = True
+            return
+        fov = 2.0 * math.atan(msg.width / (2.0 * fx))
+        if not self.fov_calibrado or abs(fov - self.FOV_H) > 1e-3:
+            self.get_logger().info(
+                f"[CAMERA] FOV horizontal do camera_info: {math.degrees(fov):.1f} graus "
+                f"(largura={msg.width}px, fx={fx:.1f})"
+            )
+        self.FOV_H = fov
+        self.fov_calibrado = True
 
     def pose_callback(self, msg):
         tigo_pose = next(
@@ -390,6 +609,7 @@ class YoloDepthGap(Node):
                 'class': d['class'],
                 'conf': d['conf'],
                 'margin_m': d['margin_m'],
+                'relevante': d.get('relevante', True),
                 'dist_z': dist_z,
                 'angulo': angulo,
                 'centro_x': centro_x
@@ -403,8 +623,11 @@ class YoloDepthGap(Node):
     def aplicar_inflacao_semantica(self, perfil_bruto, objetos, larg):
         perfil_mod = np.copy(perfil_bruto)
         obstaculos_criticos = []
+        self.colunas_infladas = []
 
         for obj in objetos:
+            if not obj.get('relevante', True):
+                continue  # classe fora do dicionário de margens: não altera a navegação
             z = obj['dist_z']
             if z > self.DIST_AVISO_SEMANTICO or z <= 0.08:
                 continue
@@ -416,6 +639,7 @@ class YoloDepthGap(Node):
             delta_px = int((margem_m / max(z * self.FOV_H, 0.1)) * larg)
             c_ini = max(0, x1 - delta_px)
             c_fim = min(larg, x2 + delta_px)
+            self.colunas_infladas.append((c_ini, c_fim, z < self.DIST_CRITICA_SEMANTICA))
 
             if z < self.DIST_CRITICA_SEMANTICA:
                 # Bloqueio forçado: garante que nenhum gap passe por este obstáculo
@@ -591,6 +815,38 @@ class YoloDepthGap(Node):
             )
             self.ultimo_diagnostico = tempo_atual
 
+        self.gap_escolhido = None
+        self.executar_maquina_estados(dist_frontal, perfil_semantico, obstaculos_criticos,
+                                      objetos, larg, centro_x, tempo_atual)
+
+        # Pós-processamento executado em TODO ciclo (antes, os 'return' da máquina de estados
+        # impediam que a GUI fosse desenhada nos ciclos de desvio rápido).
+        with self.yolo_lock:
+            latencia = self.ultima_latencia_ms
+        if self.registrador:
+            self.registrador.registrar_ciclo(self.estado, dist_frontal, self.ultimo_vx, self.ultimo_wz,
+                                             objetos, len(obstaculos_criticos), latencia, self.FOV_H)
+
+        precisa_gui = self.show_gui and (tempo_atual - self.ultimo_gui_draw > 0.05)
+        precisa_topico = (tempo_atual - self.ultima_anotada >= self.periodo_anotada
+                          and self.anotada_pub.get_subscription_count() > 0)
+        precisa_frame = self.registrador is not None and bool(objetos)
+        if precisa_gui or precisa_topico or precisa_frame:
+            imagem = self.montar_imagem_anotada(depth_array, objetos, dist_frontal, latencia)
+            if precisa_topico:
+                self.publicar_imagem_anotada(imagem, msg.header)
+                self.ultima_anotada = tempo_atual
+            if precisa_frame:
+                self.registrador.talvez_salvar_frame(imagem, objetos)
+            if precisa_gui:
+                self.mostrar_gui(imagem)
+                self.ultimo_gui_draw = tempo_atual
+
+    # ------------------------------------------------------------------
+    # Máquina de Estados (lógica de navegação inalterada em relação à v2)
+    # ------------------------------------------------------------------
+    def executar_maquina_estados(self, dist_frontal, perfil_semantico, obstaculos_criticos,
+                                 objetos, larg, centro_x, tempo_atual):
         # ==============================================================
         # MÁQUINA DE ESTADOS (TOTALMENTE REATIVA E RESILIENTE)
         # ==============================================================
@@ -610,6 +866,7 @@ class YoloDepthGap(Node):
                 if gaps_laterais:
                     # Escolhe o gap lateral com melhor score e vira diretamente para ele
                     melhor_lateral = max(gaps_laterais, key=lambda g: self._score_gap(g[3], g[2], larg))
+                    self.gap_escolhido = melhor_lateral
                     centro_lat = (melhor_lateral[0] + melhor_lateral[1]) / 2.0
                     erro_lat = (centro_x - centro_lat) / (larg / 2.0)
                     wz = math.copysign(min(abs(erro_lat) * 1.2, self.WZ_GIRO_MAX), erro_lat)
@@ -633,6 +890,7 @@ class YoloDepthGap(Node):
 
             if melhor_gap:
                 self.tentativas_recuo = 0
+                self.gap_escolhido = melhor_gap
                 g_inicio, g_fim, z_medio, g_larg = melhor_gap
                 g_centro = (g_inicio + g_fim) / 2.0
 
@@ -720,36 +978,84 @@ class YoloDepthGap(Node):
         elif self.estado == 'BLOQUEADO':
             self.parar()
 
-        # Visualização Gráfica Opcional (limitada a 20 FPS para manter fluidez total)
-        if self.show_gui and (tempo_atual - self.ultimo_gui_draw > 0.05):
-            self.desenhar_gui(depth_array, objetos, dist_frontal)
-            self.ultimo_gui_draw = tempo_atual
+    # ------------------------------------------------------------------
+    # Imagem Anotada (GUI OpenCV, tópico /yolo/annotated e frames salvos)
+    # ------------------------------------------------------------------
+    def montar_imagem_anotada(self, depth_array, objetos, dist_frontal, latencia_ms):
+        """Desenha sobre a imagem RGB: faixas infladas, caixas do YOLO com Z, gap escolhido e status.
 
-    def desenhar_gui(self, depth_array, objetos, dist_frontal):
-        try:
-            alt, larg = depth_array.shape
-            if self.latest_rgb_cv is not None:
-                canvas = cv2.resize(self.latest_rgb_cv, (larg, alt))
+        Cores das caixas:  vermelho = crítico (Z < 1,0 m, direção bloqueada)
+                           laranja  = penalizado (Z < 2,5 m, perfil reduzido para 0,7*Z)
+                           verde    = detectado, ainda distante
+                           cinza    = classe ignorada pela navegação (fora do dicionário)
+        """
+        alt, larg = depth_array.shape
+        if self.latest_rgb_cv is not None:
+            canvas = cv2.resize(self.latest_rgb_cv, (larg, alt)).copy()
+        else:
+            d_norm = np.clip(depth_array / 6.0 * 255.0, 0, 255).astype(np.uint8)
+            canvas = cv2.applyColorMap(d_norm, cv2.COLORMAP_JET)
+
+        # Faixas de colunas infladas pela margem semântica (translúcidas)
+        if self.colunas_infladas:
+            camada = canvas.copy()
+            for c_ini, c_fim, critico in self.colunas_infladas:
+                cor = (0, 0, 255) if critico else (0, 140, 255)
+                cv2.rectangle(camada, (int(c_ini), 0), (int(c_fim), alt), cor, -1)
+            canvas = cv2.addWeighted(camada, 0.22, canvas, 0.78, 0)
+
+        # Gap escolhido (faixa verde na base + seta do centro da imagem até o centro do gap)
+        if self.gap_escolhido is not None:
+            g_ini, g_fim = int(self.gap_escolhido[0]), int(self.gap_escolhido[1])
+            cv2.rectangle(canvas, (g_ini, alt - 18), (g_fim, alt - 6), (0, 200, 0), -1)
+            cv2.arrowedLine(canvas, (larg // 2, alt - 30), ((g_ini + g_fim) // 2, alt - 70),
+                            (0, 255, 0), 2, tipLength=0.25)
+
+        for obj in objetos:
+            x1, y1, x2, y2 = obj['box']
+            z = obj['dist_z']
+            if not obj.get('relevante', True):
+                cor = (160, 160, 160)
+            elif z < self.DIST_CRITICA_SEMANTICA:
+                cor = (0, 0, 255)
+            elif z < self.DIST_AVISO_SEMANTICO:
+                cor = (0, 140, 255)
             else:
-                d_norm = np.clip(depth_array / 6.0 * 255.0, 0, 255).astype(np.uint8)
-                canvas = cv2.applyColorMap(d_norm, cv2.COLORMAP_JET)
+                cor = (0, 220, 0)
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), cor, 2)
+            rotulo = f"{obj['class']} {obj['conf']:.2f} | Z={z:.2f}m"
+            (tw, th), _ = cv2.getTextSize(rotulo, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            ty = y1 - 4 if y1 - th - 8 > 44 else y1 + th + 6   # não esconder atrás da barra de status
+            ty = max(ty, 44 + th + 6)
+            cv2.rectangle(canvas, (x1, ty - th - 4), (x1 + tw + 4, ty + 2), cor, -1)
+            cv2.putText(canvas, rotulo, (x1 + 2, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
 
-            for obj in objetos:
-                x1, y1, x2, y2 = obj['box']
-                z = obj['dist_z']
-                cor = (0, 0, 255) if z < self.DIST_CRITICA_SEMANTICA else (0, 255, 0)
-                cv2.rectangle(canvas, (x1, y1), (x2, y2), cor, 2)
-                cv2.putText(
-                    canvas, f"{obj['class']}: {z:.2f}m",
-                    (x1, max(15, y1 - 5)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, cor, 1
-                )
+        # Barra de status
+        cv2.rectangle(canvas, (0, 0), (larg, 44), (30, 30, 30), -1)
+        frontal = f"{dist_frontal:.2f}m" if dist_frontal is not None else "N/A"
+        linha1 = f"Estado: {self.estado} | Frontal P5: {frontal} | Vx={self.ultimo_vx:.2f} Wz={self.ultimo_wz:.2f}"
+        yolo = f"YOLO {latencia_ms:.0f} ms" if self.detector.ativo else "YOLO desativado"
+        linha2 = f"{yolo} | objs={len(objetos)} | FOV={math.degrees(self.FOV_H):.1f} graus"
+        cv2.putText(canvas, linha1, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(canvas, linha2, (8, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 255, 200), 1)
+        return canvas
 
-            status = f"Estado: {self.estado}"
-            if dist_frontal:
-                status += f" | Frontal: {dist_frontal:.2f}m"
-            cv2.putText(canvas, status, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-            cv2.imshow("TIGO Semantico", canvas)
+    def publicar_imagem_anotada(self, imagem_bgr, header):
+        msg = Image()
+        msg.header = header
+        msg.height, msg.width = imagem_bgr.shape[:2]
+        msg.encoding = 'bgr8'
+        msg.is_bigendian = 0
+        msg.step = msg.width * 3
+        # array.array('B') em vez de bytes: o setter do rclpy aceita array 'B' sem validar
+        # elemento por elemento. Com bytes, ele percorria ~900 mil valores por imagem e
+        # derrubava o laço de controle de ~14 Hz para ~4 Hz.
+        msg.data = array.array('B', np.ascontiguousarray(imagem_bgr).tobytes())
+        self.anotada_pub.publish(msg)
+
+    def mostrar_gui(self, imagem):
+        try:
+            cv2.imshow("TIGO Semantico", imagem)
             cv2.waitKey(1)
         except Exception as e:
             self.show_gui = False
@@ -759,6 +1065,19 @@ class YoloDepthGap(Node):
         self.thread_yolo_ativa = False
         self.novo_rgb_evento.set()
         self.parar()
+        # 1º) salva os resultados – antes de qualquer espera que possa ser interrompida.
+        if self.registrador:
+            resumo = self.registrador.fechar({'fov_final_graus': round(math.degrees(self.FOV_H), 2),
+                                              'fov_calibrado_por_camera_info': self.fov_calibrado})
+            print(f"[LOG] Resumo salvo em {self.registrador.dir}/resumo.json: "
+                  f"{json.dumps(resumo, ensure_ascii=False)}", flush=True)
+            self.registrador = None
+        # 2º) espera a thread de inferência terminar; sem isso o interpretador encerrava com a
+        # thread do PyTorch ainda ativa ("terminate called without an active exception").
+        try:
+            self.thread_yolo.join(timeout=3.0)
+        except KeyboardInterrupt:
+            pass
         if self.show_gui:
             cv2.destroyAllWindows()
         super().destroy_node()
@@ -768,23 +1087,43 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="TIGO - YOLO + Profundidade + GAP")
     parser.add_argument('--model', type=str, default='yolov8n.pt', help='Modelo YOLO')
     parser.add_argument('--conf', type=float, default=0.35, help='Confiança mínima')
+    parser.add_argument('--imgsz', type=int, default=320, help='Resolução de inferência do YOLO (px)')
     parser.add_argument('--gui', action='store_true', help='Ativa interface gráfica OpenCV')
+    parser.add_argument('--fov-graus', type=float, default=60.0,
+                        help='FOV horizontal inicial (graus); substituído pelo camera_info quando chegar')
+    parser.add_argument('--todas-classes', action='store_true',
+                        help='Usa todas as 80 classes do COCO na navegação (padrão: só classes internas)')
+    parser.add_argument('--log-dir', type=str, default=None,
+                        help='Pasta dos resultados (padrão: resultados/<data-hora>_yolo)')
+    parser.add_argument('--sem-log', action='store_true', help='Não grava CSVs nem frames')
+    parser.add_argument('--hz-anotada', type=float, default=10.0,
+                        help='Taxa máxima de publicação de /yolo/annotated (Hz)')
     cli_args, ros_args = parser.parse_known_args(sys.argv[1:])
+
+    log_dir = None
+    if not cli_args.sem_log:
+        raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log_dir = cli_args.log_dir or os.path.join(
+            raiz, 'resultados', datetime.now().strftime('%Y%m%d_%H%M%S') + '_yolo')
 
     rclpy.init(args=ros_args)
     node = YoloDepthGap(
         model_name=cli_args.model,
         conf_thresh=cli_args.conf,
-        show_gui=cli_args.gui
+        show_gui=cli_args.gui,
+        imgsz=cli_args.imgsz,
+        fov_graus=cli_args.fov_graus,
+        todas_classes=cli_args.todas_classes,
+        log_dir=log_dir,
+        hz_anotada=cli_args.hz_anotada,
     )
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        node.destroy_node()
         if rclpy.ok():
-            node.parar()
-            node.destroy_node()
             rclpy.shutdown()
 
 

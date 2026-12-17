@@ -384,8 +384,17 @@ Concluído:
 - ROS 2 Humble e Ignition Gazebo integrados pela ponte `run_bridge.sh`
 - Algoritmo Gap Following reativo com recuo progressivo e varredura 360º (`gap_phase35.py`)
 - Navegação Semântica com Desvio de Obstáculos YOLOv8n + Profundidade + GAP (`yolo_depth_gap.py`)
-- Arquitetura multi-thread assíncrona (inferência a 45 FPS e controle a 20 Hz)
+- Arquitetura multi-thread assíncrona (YOLO isolado ≈ 22 ms; com o Gazebo na mesma CPU, mediana de 63 ms e controle ≈ 11 Hz, medido em 09/12/2026)
 - Conversão de imagem independente de `cv_bridge` para compatibilidade total com NumPy 2.x
+
+Revisão v3 (09/12/2026), YOLO de fato exercitado no Gazebo:
+
+- Mundo `worlds/yolo_semantic.sdf` com pessoas e cadeiras do Gazebo Fuel (classes COCO) e uma caixa de controle sem classe
+- FOV lido do `camera_info` da RGB nos dois controladores (antes: 87° fixos, sendo que a câmera simulada tem 60°)
+- Margens com nomes reais do COCO e filtro de classes de ambiente interno
+- Tópico `/yolo/annotated` exibido em painel dentro da GUI do Gazebo
+- Registro de CSVs/frames, `registrar_trajetoria.py`, `rodar_experimento.sh` e `avaliar_resultados.py`
+- Correções: `camera_info` inconsistente da depth camera no Fortress, publicação lenta de `Image` no rclpy e core dump ao encerrar
 
 Em validação:
 

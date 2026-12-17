@@ -69,7 +69,8 @@ O sistema foi estruturado integrando simulação física, middleware robótico e
 3. **Navegação Reativa Clássica (`scripts/gap_phase35.py`):**
    - Segmentação horizontal de profundidade, extração de gaps navegáveis, seleção por score ponderado e máquina de estados com recuo incremental e varredura 360° em caso de bloqueio frontal.
 4. **Navegação Semântica com Deep Learning (`scripts/yolo_depth_gap.py`):**
-   - Arquitetura multi-thread desacoplada: Worker Thread para inferência YOLOv8n a 45 FPS e thread principal mantendo o loop de controle reativo a 20 Hz.
+   - Arquitetura multi-thread desacoplada: Worker Thread para inferência YOLOv8n e thread principal com o loop de controle reativo (medido em 09/12/2026 com o Gazebo na mesma CPU: YOLO ≈ 63 ms de mediana, controle ≈ 11 Hz).
+   - Publica `/yolo/annotated` (visível em painel dentro do Gazebo) e registra CSVs/frames para análise (`docs/YOLO_DEPTH_GAP.md`, seção 7).
    - Inflação métrica e projeção angular de margens de segurança personalizadas por classe de objeto.
    - Interface visual interativa OpenCV (`--gui`) com caixas 3D, distâncias métricas e telemetria.
 
@@ -184,6 +185,19 @@ python3 scripts/yolo_depth_gap.py --gui
 > - `--conf 0.40`: Ajusta o limiar de confiança das detecções.
 
 ---
+
+### 5. Gerar Resultados (mundo com pessoas e cadeiras)
+
+```bash
+./scripts/run_simulation.sh worlds/yolo_semantic.sdf                 # Terminal 1
+GZ_WORLD_NAME=lacea_yolo_semantic ./scripts/run_bridge.sh            # Terminal 2
+export GZ_WORLD_NAME=lacea_yolo_semantic                             # Terminal 3
+./scripts/rodar_experimento.sh yolo 5 90
+./scripts/rodar_experimento.sh baseline 5 90
+python3 scripts/avaliar_resultados.py resultados/*_yolo_* resultados/*_baseline_*
+```
+
+O Gazebo abre com o painel **"YOLO + Profundidade (/yolo/annotated)"**, que mostra as detecções, a distância Z, as margens infladas e o gap escolhido. Detalhes em `docs/YOLO_DEPTH_GAP.md`, seção 7.
 
 ## 6. Próximas Etapas
 

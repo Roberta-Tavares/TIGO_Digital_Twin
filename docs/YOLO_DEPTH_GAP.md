@@ -79,7 +79,7 @@ Para cada objeto detectado pelo YOLO com bounding box $[x_1, y_1, x_2, y_2]$, cl
    $$Z_{\text{obj}} = \text{percentil}_{20}\left(D[y_{1,\text{roi}}:y_{2,\text{roi}},\, x_{1,\text{roi}}:x_{2,\text{roi}}]\right)$$
 3. O ângulo horizontal do obstáculo em relação ao eixo frontal do robô é calculado por:
    $$\theta_{\text{obj}} = \left(\frac{x_{\text{centro}} - W / 2}{W}\right) \cdot \text{FOV}_H$$
-   onde $W = 640\text{ px}$ e $\text{FOV}_H = 87^\circ \approx 1{,}518\text{ rad}$.
+   onde $W = 640\text{ px}$ e $\text{FOV}_H$ é lido do `camera_info` da câmera RGB: $\text{FOV}_H = 2\arctan\left(\frac{W}{2 f_x}\right) = 60^\circ \approx 1{,}047\text{ rad}$ no Gazebo. *(Até a revisão v3 este valor era fixo em $87^\circ$, o da HP60C real; ver seção 7.)*
 
 ### 3.2. Inflação Semântica no Perfil de Profundidade
 Cada classe possui uma margem física adicional de segurança $M_{\text{classe}}$ em metros:
@@ -137,13 +137,13 @@ Para executar a simulação com a percepção semântica ativada:
 ### Terminal 1 – Simulação no Ignition Gazebo
 ```bash
 cd /home/betinha/TIGO_Digital_Twin
-./scripts/run_simulation.sh worlds/gap_challenge.sdf
+./scripts/run_simulation.sh worlds/yolo_semantic.sdf   # mundo com pessoas e cadeiras (seção 7)
 ```
 
 ### Terminal 2 – Ponte de Comunicação ROS 2 ↔ Gazebo
 ```bash
 cd /home/betinha/TIGO_Digital_Twin
-export GZ_WORLD_NAME=lacea_gap_challenge
+export GZ_WORLD_NAME=lacea_yolo_semantic
 ./scripts/run_bridge.sh
 ```
 
@@ -151,14 +151,18 @@ export GZ_WORLD_NAME=lacea_gap_challenge
 ```bash
 cd /home/betinha/TIGO_Digital_Twin
 source /opt/ros/humble/setup.bash
-export GZ_WORLD_NAME=lacea_gap_challenge
-python3 scripts/yolo_depth_gap.py --gui
+export GZ_WORLD_NAME=lacea_yolo_semantic
+python3 scripts/yolo_depth_gap.py            # a imagem anotada aparece no painel do Gazebo
 ```
 
 > **Opções de Linha de Comando:**
 > - `--gui`: Abre a janela gráfica do OpenCV exibindo caixas delimitadoras coloridas, distância métrica dos obstáculos e vetores de navegação. *(Omitir caso queira executar em modo headless direto no terminal).*
 > - `--conf 0.40`: Ajusta o limiar de confiança mínima do detector (padrão: `0.35`).
 > - `--model yolov8s.pt`: Permite utilizar um modelo de pesos customizado.
+> - `--imgsz 320`: resolução de inferência do YOLO.
+> - `--log-dir resultados/minha_execucao`: pasta dos CSVs/frames (padrão: `resultados/<data-hora>_yolo`); `--sem-log` desliga.
+> - `--todas-classes`: deixa todas as 80 classes do COCO influenciarem a navegação (padrão: só classes de ambiente interno).
+> - `--fov-graus 60`: FOV inicial, usado até o `camera_info` chegar.
 
 ---
 
@@ -174,3 +178,48 @@ python3 scripts/yolo_depth_gap.py --gui
 | **Comportamento em Bloqueio** | Recuo e varredura temporal | Desvio lateral ativo em tempo real ou varredura 360 inteligente |
 
 O sistema demonstrou navegação fluida, sem travamentos de CPU, com desvios seguros e visualização em tempo real das decisões de controle.
+
+
+---
+
+## 7. Revisão v3 (09/12/2026) – YOLO efetivamente exercitado no Gazebo e geração de resultados
+
+### 7.1. Diagnóstico da versão anterior
+O código do YOLO rodava, mas **nos mundos `lacea.sdf` e `gap_challenge.sdf` não havia nada que o YOLOv8 (treinado no COCO) reconhecesse**: só a malha do laboratório e caixas lisas. Como "box" não é uma classe do COCO, as detecções saíam vazias (ou falsas) e o robô navegava, na prática, só com o Gap Following geométrico. Além disso:
+
+| Problema | Efeito |
+|---|---|
+| `FOV_H` fixo em 87° (HP60C real), câmera simulada com 60° | ângulos dos objetos e largura da inflação ≈ 45% errados no Gazebo |
+| Margens com `'table'` e `'box'` | nomes que não existem no COCO (o correto é `'dining table'`); nunca eram aplicadas |
+| Nenhum registro de dados | os números citados (45 FPS, 20 Hz) não tinham medição guardada |
+
+### 7.2. O que foi alterado
+1. **Mundo `worlds/yolo_semantic.sdf`**: LACEA + 2 pessoas (*Standing person*, *Casual female*), 2 cadeiras (*Chair*, *OfficeChairBlack*) do Gazebo Fuel e uma caixa vermelha como **controle sem classe**. Luz pontual de preenchimento (o interior do LACEA ficava escuro). A GUI do Gazebo já abre com dois painéis *Image Display*: `/yolo/annotated` e a câmera RGB crua.
+2. **FOV lido do `camera_info`** em `yolo_depth_gap.py` **e** em `gap_phase35.py`, para que a comparação seja justa: $\text{FOV}_H = 2\arctan(W / 2f_x)$.
+3. **Classes do COCO**: dicionário `MARGENS_CLASSE` com nomes reais. Só essas classes alteram a navegação; as demais (ex.: `stop sign`, `traffic light`) são registradas mas ignoradas (`--todas-classes` desfaz o filtro).
+4. **Tópico `/yolo/annotated`** (bgr8, ≤ 10 Hz): caixas coloridas por criticidade (vermelho Z < 1 m, laranja Z < 2,5 m, verde distante, cinza ignorada), faixas de colunas infladas, gap escolhido e barra de status. O `run_bridge.sh` leva o tópico para o Gazebo.
+5. **Registro de resultados** (`--log-dir`): `deteccoes.csv`, `controle.csv`, `frames/`, `metadados.json`, `resumo.json`.
+6. **Novos scripts**: `registrar_trajetoria.py` (pose real do robô, independe do controlador), `rodar_experimento.sh` (N execuções repetíveis com reposicionamento do robô) e `avaliar_resultados.py` (métricas, tabela e gráficos).
+7. A máquina de estados foi movida para `executar_maquina_estados()` **sem alterar a lógica**; o pós-processamento (registro e imagem anotada) agora roda em todo ciclo.
+
+### 7.3. Problemas encontrados nesta revisão e soluções
+| Problema | Causa | Solução |
+|---|---|---|
+| `camera_info` da profundidade dava FOV de 98° | No Gazebo Fortress o `camera_info` da *depth camera* sai com $f_x = 277$, $c_x = 160$ (valores de 320×240) para uma imagem de 640×480 | Usar o `camera_info` da câmera RGB (mesma pose e FOV) e descartar mensagens com $|c_x - W/2| > 0{,}1W$ |
+| Laço de controle caiu para ~4 Hz | Atribuir `bytes` a `Image.data` no rclpy valida byte a byte (~900 mil por imagem) | Atribuir `array.array('B', ...)`, que o rclpy aceita sem validar elemento a elemento → ~11 Hz |
+| Core dump ao encerrar (`terminate called without an active exception`) | Interpretador terminava com a thread do PyTorch ativa | `join()` da thread no `destroy_node()`; resumo salvo **antes** da espera |
+| Cadeira preta de escritório não é detectada; caixa vira `stop sign` | Câmera a ~16 cm do chão vê só pés/rodízios; objeto liso vermelho lembra placa | Mantidos no mundo de propósito: são falso negativo e falso positivo reais a relatar. Filtro de classes impede que o falso positivo afete a navegação |
+
+### 7.4. Como gerar resultados
+```bash
+# Terminal 1 e 2: simulação + bridge (seção 5, com worlds/yolo_semantic.sdf)
+# Terminal 3:
+export GZ_WORLD_NAME=lacea_yolo_semantic
+./scripts/rodar_experimento.sh yolo     5 90
+./scripts/rodar_experimento.sh baseline 5 90
+python3 scripts/avaliar_resultados.py resultados/*_yolo_* resultados/*_baseline_*
+# -> resultados/relatorio/{resumo.md, metricas_execucoes.csv, *.png}
+```
+**Validação (09/12/2026, Gazebo headless, CPU, 2 execuções × 60 s por controlador, só para testar o pipeline, sem valor estatístico):** FOV calibrado em 60,0°, latência do YOLO com mediana de 63 ms (p95 128 ms) com o simulador rodando junto, laço de controle ≈ 11 Hz, 333 detecções de `person` (conf. média 0,68) e 276 de `chair` (0,63). Os dois controladores ficaram retidos na região da `pessoa_1` e da `cadeira_1` nos 60 s. Para conclusões, rode ≥ 5 execuções mais longas.
+
+> A medição antiga de "45 FPS / 20 Hz" foi feita com o YOLO isolado. Com o Gazebo renderizando na mesma CPU, os valores medidos são os de cima. A seção 6 deve ser lida com isso em mente.

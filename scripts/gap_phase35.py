@@ -34,7 +34,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from geometry_msgs.msg import Twist
 from cv_bridge import CvBridge
 from tf2_msgs.msg import TFMessage
@@ -58,6 +58,15 @@ class GapPhase35(Node):
         self.cmd_pub = self.create_publisher(Twist, self.cmd_topic, 10)
         self.bridge = CvBridge()
 
+        # [2026-12-09] FOV lido do camera_info (ver docs/YOLO_DEPTH_GAP.md, seção 7).
+        # O valor fixo de 87 graus é o da HP60C real; a câmera simulada tem 60 graus.
+        # Usa o camera_info da RGB: o da profundidade no Gazebo Fortress vem inconsistente.
+        self.fov_info_sub = self.create_subscription(
+            CameraInfo, '/ascamera_hp60c/camera_publisher/rgb0/camera_info',
+            self.camera_info_callback, 10
+        )
+        self.fov_calibrado = False
+
         # --- PARÂMETROS DE NAVEGAÇÃO ---
         self.DIST_OBSTACULO      = 0.7    # Profundidade mínima p/ considerar coluna livre (m)
         self.DIST_GATILHO_RECUO  = 0.6    # Distância frontal p/ iniciar manobra de desvio (m)
@@ -74,8 +83,9 @@ class GapPhase35(Node):
         self.W_LARG = 0.4
         self.W_PROF = 0.6
 
-        # FOV horizontal estimado da câmera (rad); ajuste se necessário
-        self.FOV_H = math.radians(87.0)
+        # FOV horizontal da câmera (rad). Valor inicial = câmera simulada (1.047 rad = 60 graus,
+        # ver urdf/tigo.sdf). É substituído pelo valor calculado do camera_info assim que chegar.
+        self.FOV_H = math.radians(60.0)
 
         # --- ESTADO ---
         self.estado = 'NAVEGANDO'
@@ -136,6 +146,20 @@ class GapPhase35(Node):
     # ------------------------------------------------------------------
     # Pose callback
     # ------------------------------------------------------------------
+    def camera_info_callback(self, msg):
+        """FOV_H = 2 * atan(largura / (2 * fx)), com fx = K[0] da matriz intrínseca."""
+        fx = float(msg.k[0])
+        if fx <= 0.0 or msg.width == 0 or abs(msg.k[2] - msg.width / 2.0) > 0.1 * msg.width:
+            return  # K inconsistente com a resolução publicada
+        fov = 2.0 * math.atan(msg.width / (2.0 * fx))
+        if not self.fov_calibrado or abs(fov - self.FOV_H) > 1e-3:
+            self.get_logger().info(
+                f"[CAMERA] FOV horizontal do camera_info: {math.degrees(fov):.1f} graus "
+                f"(largura={msg.width}px, fx={fx:.1f})"
+            )
+        self.FOV_H = fov
+        self.fov_calibrado = True
+
     def pose_callback(self, msg):
         tigo_pose = next(
             (t for t in msg.transforms if t.child_frame_id == 'tigo'),

@@ -1,0 +1,30 @@
+{
+  "inicio": "2026-12-09T15:16:22",
+  "mundo": "lacea_yolo_semantic",
+  "modelo": "yolov8n.pt",
+  "conf_min": 0.35,
+  "imgsz": 320,
+  "todas_classes": false,
+  "fov_inicial_graus": 60.0,
+  "margens_classe_m": {
+    "person": 0.4,
+    "dog": 0.35,
+    "cat": 0.3,
+    "chair": 0.25,
+    "couch": 0.35,
+    "bench": 0.3,
+    "dining table": 0.3,
+    "bed": 0.3,
+    "potted plant": 0.2,
+    "suitcase": 0.2,
+    "backpack": 0.15,
+    "bottle": 0.15,
+    "tv": 0.2,
+    "refrigerator": 0.25,
+    "toilet": 0.2,
+    "bicycle": 0.35
+  },
+  "dist_aviso_semantico_m": 2.5,
+  "dist_critica_semantica_m": 1.0,
+  "yolo_ativo": true
+}

@@ -1,0 +1,44 @@
+{
+  "duracao_s": 247.55,
+  "ciclos_controle": 1471,
+  "frames_salvos": 147,
+  "inferencias_yolo": 909,
+  "latencia_yolo_ms": {
+    "media": 267.76,
+    "p50": 238.55,
+    "p95": 474.55,
+    "max": 8396.23
+  },
+  "deteccoes_por_classe": {
+    "person": {
+      "n": 606,
+      "conf_media": 0.734
+    },
+    "bed": {
+      "n": 194,
+      "conf_media": 0.542
+    },
+    "chair": {
+      "n": 120,
+      "conf_media": 0.498
+    },
+    "tv": {
+      "n": 52,
+      "conf_media": 0.471
+    },
+    "surfboard": {
+      "n": 12,
+      "conf_media": 0.509
+    },
+    "skateboard": {
+      "n": 5,
+      "conf_media": 0.449
+    },
+    "umbrella": {
+      "n": 3,
+      "conf_media": 0.444
+    }
+  },
+  "fov_final_graus": 59.99,
+  "fov_calibrado_por_camera_info": true
+}

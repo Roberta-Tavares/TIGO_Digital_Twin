@@ -69,7 +69,7 @@ O sistema foi estruturado integrando simulação física, middleware robótico e
 3. **Navegação Reativa Clássica (`scripts/gap_phase35.py`):**
    - Segmentação horizontal de profundidade, extração de gaps navegáveis, seleção por score ponderado e máquina de estados com recuo incremental e varredura 360° em caso de bloqueio frontal.
 4. **Navegação Semântica com Deep Learning (`scripts/yolo_depth_gap.py`):**
-   - Arquitetura multi-thread desacoplada: Worker Thread para inferência YOLOv8n e thread principal com o loop de controle reativo (medido em 09/12/2026 com o Gazebo na mesma CPU: YOLO ≈ 63 ms de mediana, controle ≈ 11 Hz).
+   - Arquitetura multi-thread desacoplada: Worker Thread para inferência YOLOv8n e thread principal com o loop de controle reativo (medido em 09/12/2026 com o Gazebo na mesma CPU: na validação headless de 60 s, YOLO com mediana de 63 ms e controle ≈ 11 Hz; na execução registrada de 248 s em `resultados/20261209_151622_yolo`, mediana de 239 ms e controle ≈ 6 Hz).
    - Publica `/yolo/annotated` (visível em painel dentro do Gazebo) e registra CSVs/frames para análise (`docs/YOLO_DEPTH_GAP.md`, seção 7).
    - Inflação métrica e projeção angular de margens de segurança personalizadas por classe de objeto.
    - Interface visual interativa OpenCV (`--gui`) com caixas 3D, distâncias métricas e telemetria.

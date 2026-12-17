@@ -384,7 +384,7 @@ Concluído:
 - ROS 2 Humble e Ignition Gazebo integrados pela ponte `run_bridge.sh`
 - Algoritmo Gap Following reativo com recuo progressivo e varredura 360º (`gap_phase35.py`)
 - Navegação Semântica com Desvio de Obstáculos YOLOv8n + Profundidade + GAP (`yolo_depth_gap.py`)
-- Arquitetura multi-thread assíncrona (YOLO isolado ≈ 22 ms; com o Gazebo na mesma CPU, mediana de 63 ms e controle ≈ 11 Hz, medido em 09/12/2026)
+- Arquitetura multi-thread assíncrona (YOLO isolado ≈ 22 ms; com o Gazebo na mesma CPU, em 09/12/2026: mediana de 63 ms e controle ≈ 11 Hz na validação headless de 60 s, e mediana de 239 ms e controle ≈ 6 Hz na execução registrada de 248 s)
 - Conversão de imagem independente de `cv_bridge` para compatibilidade total com NumPy 2.x
 
 Revisão v3 (09/12/2026), YOLO de fato exercitado no Gazebo:

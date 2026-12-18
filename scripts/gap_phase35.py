@@ -141,7 +141,8 @@ class GapPhase35(Node):
 
     def coluna_para_angulo(self, coluna, larg):
         """Converte coluna de pixel para ângulo relativo ao eixo frontal (rad)."""
-        return (coluna / larg - 0.5) * self.FOV_H
+        # Coluna à esquerda da imagem = ângulo positivo (para a esquerda, como o yaw do ROS)
+        return (0.5 - coluna / larg) * self.FOV_H
 
     # ------------------------------------------------------------------
     # Pose callback

@@ -225,3 +225,39 @@ python3 scripts/avaliar_resultados.py resultados/*_yolo_* resultados/*_baseline_
 **Execução registrada (09/12/2026, 248 s, `resultados/20261209_151622_yolo`):** latência do YOLO com mediana de 239 ms (p95 475 ms, máximo 8,4 s), 909 inferências e 1471 ciclos de controle (≈ 6 Hz). Foram 992 detecções: `person` 606 (conf. média 0,73), `bed` 194, `chair` 120 e `tv` 52. Não há cama nem TV no mundo, então `bed` e `tv` (25% das detecções) são falsos positivos, e as duas classes estão em `MARGENS_CLASSE`, ou seja, alteram a navegação. A latência ficou bem maior que na validação headless; as condições das duas medições não foram as mesmas, por isso os números não devem ser comparados diretamente.
 
 > A medição antiga de "45 FPS / 20 Hz" foi feita com o YOLO isolado. Com o Gazebo renderizando na mesma CPU, os valores medidos são os de cima. A seção 6 deve ser lida com isso em mente.
+
+## 8. Varredura de ±90° com memória de gaps e correção do ângulo (17/12/2026)
+
+### 8.1. Varredura de ±90° (`--varredura 180`)
+Na execução de 17/12 o robô passou 47% do tempo em `VARRENDO_360`. Com `--varredura 180`, quando
+o robô fica sem saída, depois do recuo:
+
+1. **Memória de gaps:** durante a navegação o robô guarda os gaps que vê, com a direção no mundo
+   (yaw) e o lugar onde foram vistos. Se houver um gap lembrado a até 90° para cada lado, visto há
+   no máximo `--memoria-s` segundos (padrão 5 s) e a até `--memoria-m` metros (padrão 0,5 m), e fora
+   da direção em que o robô travou (±20°), ele alinha direto com esse gap. A memória é esvaziada a
+   cada uso: se o gap falhar, o próximo bloqueio faz uma varredura nova.
+2. **Varredura de ±90° (`VARRENDO_LADOS`):** gira 90° para a direita e depois 90° para a esquerda.
+   Com o FOV de 60° da câmera, isso cobre de −120° a +120°.
+3. **360° como último recurso:** se nada for achado em ±90°, faz a varredura de 360° de antes.
+
+O padrão continua sendo `--varredura 360`, para manter as execuções anteriores reproduzíveis. Para
+comparar os dois modos:
+```bash
+./scripts/rodar_experimento.sh yolo 5 90                              # 360°
+YOLO_ARGS="--varredura 180" ./scripts/rodar_experimento.sh yolo 5 90  # ±90° + memória
+```
+O modo usado fica em `metadados.json` (`varredura_graus`).
+
+### 8.2. Correção do sinal do ângulo
+`coluna_para_angulo()` dava ângulo **positivo para o lado direito** da imagem, mas no ROS o yaw
+positivo é para a **esquerda**. A navegação reativa (`NAVEGANDO`) não usa essa função e virava
+para o lado certo; o erro aparecia depois das varreduras, quando o robô voltava para o gap guardado
+(`alvo_yaw = yaw + ângulo`): ele mirava o lado espelhado, até 60° fora do gap. Num teste da máquina
+de estados sem o Gazebo (gap colocado a 70°), o robô alinhava em 24° antes da correção e em 67°
+depois. Corrigido em `yolo_depth_gap.py` e em `gap_phase35.py` (os dois do Gazebo; o código do
+robô físico usa outra lógica).
+
+Consequência nos dados: a coluna `angulo_graus` do `deteccoes.csv` mudou de sinal. Execuções com
+`"angulo_positivo": "esquerda"` no `metadados.json` usam o sinal novo; as anteriores (como
+`resultados/20261209_151622_yolo`) estão com o sinal invertido.

@@ -20,6 +20,13 @@ Revisão v3 (2026-12-09) – ver docs/YOLO_DEPTH_GAP.md, seção 7:
   - Publica /yolo/annotated (sensor_msgs/Image) para ver o que o robô "vê" dentro do Gazebo.
   - Registra deteccoes.csv, controle.csv, frames anotados e resumo.json em --log-dir.
 
+Opção --varredura 180: quando o robô fica sem saída, em vez de girar 360 graus:
+  1. usa um gap visto recentemente durante a navegação (memória de gaps), se houver um
+     válido a até 90 graus para cada lado;
+  2. senão, gira 90 graus para a direita e 90 graus para a esquerda procurando gaps
+     (estado VARRENDO_LADOS);
+  3. só se não achar nada faz a varredura de 360 graus.
+
 Tópicos ROS 2:
   - Profundidade: /ascamera_hp60c/camera_publisher/depth0/image_raw (sensor_msgs/Image)
   - RGB:          /ascamera_hp60c/camera_publisher/rgb0/image_raw (sensor_msgs/Image)
@@ -257,7 +264,8 @@ class RegistradorResultados:
 # ============================================================================
 class YoloDepthGap(Node):
     def __init__(self, model_name='yolov8n.pt', conf_thresh=0.35, show_gui=False,
-                 imgsz=320, fov_graus=60.0, todas_classes=False, log_dir=None, hz_anotada=10.0):
+                 imgsz=320, fov_graus=60.0, todas_classes=False, log_dir=None, hz_anotada=10.0,
+                 varredura=360, memoria_s=5.0, memoria_m=0.5):
         super().__init__('yolo_depth_gap')
 
         self.depth_topic = '/ascamera_hp60c/camera_publisher/depth0/image_raw'
@@ -336,6 +344,13 @@ class YoloDepthGap(Node):
         self.DIST_AVISO_SEMANTICO = 2.5    # Distância máxima de influência semântica (m)
         self.DIST_CRITICA_SEMANTICA = 1.0  # Distância de bloqueio forçado (m)
 
+        # Varredura quando não há saída (ver --varredura)
+        self.MODO_VARREDURA       = varredura           # 360 ou 180
+        self.ANGULO_LADO          = math.radians(90.0)  # giro para cada lado no modo 180
+        self.MEMORIA_VALIDADE_S   = memoria_s           # idade máxima de um gap lembrado (s)
+        self.MEMORIA_DIST_M       = memoria_m           # distância máxima de onde foi visto (m)
+        self.ANGULO_BLOQUEIO      = math.radians(20.0)  # ignora gaps na direção em que travou
+
         # --- ESTADO ---
         self.estado               = 'NAVEGANDO'
         self.tempo_inicio_estado  = time.time()
@@ -352,6 +367,12 @@ class YoloDepthGap(Node):
         self.direcao_varredura    = 1.0
         self.alvo_yaw             = None
         self.melhor_gap_score     = -1.0
+        self.x_atual              = None
+        self.y_atual              = None
+        self.memoria_gaps         = []    # gaps vistos navegando: yaw no mundo, score, t, x, y
+        self.yaw_bloqueio         = None  # direção em que o robô travou
+        self.giro_varredura       = 0.0   # giro acumulado no VARRENDO_LADOS (rad, + = esquerda)
+        self.fase_varredura       = 0     # 1 = indo para a direita, 2 = indo para a esquerda
         self.larg_ultima_imagem   = 640
         self.ultimo_gui_draw      = 0.0
 
@@ -381,6 +402,12 @@ class YoloDepthGap(Node):
                 'dist_aviso_semantico_m': self.DIST_AVISO_SEMANTICO,
                 'dist_critica_semantica_m': self.DIST_CRITICA_SEMANTICA,
                 'yolo_ativo': self.detector.ativo,
+                'varredura_graus': self.MODO_VARREDURA,
+                'memoria_validade_s': self.MEMORIA_VALIDADE_S,
+                'memoria_dist_m': self.MEMORIA_DIST_M,
+                # deteccoes.csv (angulo_graus): positivo = à esquerda do robô. Execuções
+                # anteriores a 17/12/2026 (sem esta chave) gravaram o sinal invertido.
+                'angulo_positivo': 'esquerda',
             })
             self.get_logger().info(f"[LOG] Registrando resultados em: {log_dir}")
 
@@ -427,7 +454,8 @@ class YoloDepthGap(Node):
         return math.atan2(math.sin(destino - origem), math.cos(destino - origem))
 
     def coluna_para_angulo(self, coluna, larg):
-        return (coluna / larg - 0.5) * self.FOV_H
+        # Coluna à esquerda da imagem = ângulo positivo (para a esquerda, como o yaw do ROS)
+        return (0.5 - coluna / larg) * self.FOV_H
 
     # ------------------------------------------------------------------
     # Worker Thread de Inferência YOLO Assíncrona
@@ -550,12 +578,16 @@ class YoloDepthGap(Node):
             1.0 - 2.0 * (q.y * q.y + q.z * q.z),
         )
 
-        if self.estado == 'VARRENDO_360' and self.yaw_ultima_varredura is not None:
+        varrendo = self.estado in ('VARRENDO_360', 'VARRENDO_LADOS')
+        if varrendo and self.yaw_ultima_varredura is not None:
             delta = self.diferenca_angular(yaw, self.yaw_ultima_varredura)
             self.progresso_varredura += self.direcao_varredura * delta
+            self.giro_varredura += delta
 
         self.yaw_atual = yaw
-        if self.estado == 'VARRENDO_360':
+        self.x_atual = tigo_pose.transform.translation.x
+        self.y_atual = tigo_pose.transform.translation.y
+        if varrendo:
             self.yaw_ultima_varredura = yaw
 
     def iniciar_varredura(self, estado, direcao):
@@ -564,6 +596,8 @@ class YoloDepthGap(Node):
         self.estado = estado
         self.direcao_varredura   = direcao
         self.progresso_varredura = 0.0
+        self.giro_varredura      = 0.0
+        self.fase_varredura      = 1
         self.yaw_ultima_varredura = self.yaw_atual
         self.tempo_inicio_estado = time.time()
         return True
@@ -745,6 +779,46 @@ class YoloDepthGap(Node):
                 self.alvo_yaw = self.yaw_atual + angulo_relativo
 
     # ------------------------------------------------------------------
+    # Memória de gaps (modo --varredura 180)
+    # ------------------------------------------------------------------
+    def memorizar_gaps(self, perfil, larg, tempo_atual):
+        """Guarda os gaps vistos navegando, com a direção no mundo e o lugar onde foram vistos."""
+        if self.yaw_atual is None or self.x_atual is None:
+            return
+        self.memoria_gaps = [g for g in self.memoria_gaps
+                             if tempo_atual - g['t'] <= self.MEMORIA_VALIDADE_S]
+        for g_inicio, g_fim, z_medio, g_larg in self.detectar_gaps(perfil, larg):
+            centro_px = (g_inicio + g_fim) / 2.0
+            self.memoria_gaps.append({
+                'yaw': self.yaw_atual + self.coluna_para_angulo(centro_px, larg),
+                'score': self._score_gap(g_larg, z_medio, larg),
+                't': tempo_atual, 'x': self.x_atual, 'y': self.y_atual,
+            })
+
+    def escolher_gap_memoria(self, tempo_atual):
+        """Melhor gap lembrado ainda válido, a até 90 graus para cada lado e fora da direção
+        em que o robô travou. A memória é esvaziada: se esse gap falhar, o próximo bloqueio
+        faz uma varredura nova."""
+        if self.yaw_atual is None or self.x_atual is None:
+            return None
+        validos = []
+        for g in self.memoria_gaps:
+            if tempo_atual - g['t'] > self.MEMORIA_VALIDADE_S:
+                continue
+            if math.hypot(self.x_atual - g['x'], self.y_atual - g['y']) > self.MEMORIA_DIST_M:
+                continue
+            if abs(self.diferenca_angular(g['yaw'], self.yaw_atual)) > self.ANGULO_LADO:
+                continue
+            if (self.yaw_bloqueio is not None and
+                    abs(self.diferenca_angular(g['yaw'], self.yaw_bloqueio)) < self.ANGULO_BLOQUEIO):
+                continue
+            validos.append(g)
+        self.memoria_gaps = []
+        if not validos:
+            return None
+        return max(validos, key=lambda g: g['score'])
+
+    # ------------------------------------------------------------------
     # Loop Principal (Image Callback)
     # ------------------------------------------------------------------
     def image_callback(self, msg):
@@ -876,6 +950,7 @@ class YoloDepthGap(Node):
                     )
                 else:
                     # Sem gap lateral visível: recua para abrir ângulo
+                    self.yaw_bloqueio = self.yaw_atual
                     self.estado = 'RECUANDO'
                     self.tempo_inicio_estado = tempo_atual
                     self.tentativas_recuo = 1
@@ -887,6 +962,9 @@ class YoloDepthGap(Node):
 
             # Navegação normal: o desvio semântico do YOLO já inflacionou os obstáculos no perfil!
             pontuacao, melhor_gap = self.avaliar_gaps(perfil_semantico, larg, obstaculos_criticos)
+
+            if self.MODO_VARREDURA == 180:
+                self.memorizar_gaps(perfil_semantico, larg, tempo_atual)
 
             if melhor_gap:
                 self.tentativas_recuo = 0
@@ -923,6 +1001,20 @@ class YoloDepthGap(Node):
                 self.parar()
                 self.melhor_gap_score = -1.0
                 self.alvo_yaw = None
+                if self.MODO_VARREDURA == 180:
+                    lembrado = self.escolher_gap_memoria(tempo_atual)
+                    if lembrado is not None:
+                        self.alvo_yaw = lembrado['yaw']
+                        self.melhor_gap_score = lembrado['score']
+                        self.get_logger().info(
+                            f"[MEMÓRIA] Usando gap visto há {tempo_atual - lembrado['t']:.1f}s "
+                            f"(score={lembrado['score']:.3f}). Alinhando..."
+                        )
+                        self.estado = 'ALINHANDO_GAP'
+                        return
+                    if self.iniciar_varredura('VARRENDO_LADOS', -1.0):
+                        self.get_logger().info("[VARREDURA] Sem gap na memória: girando 90° para cada lado...")
+                        return
                 # Se pose estiver disponível usa varredura 360, senão gira por tempo
                 if not self.iniciar_varredura('VARRENDO_360', 1.0):
                     self.estado = 'VARRENDO_TEMPO'
@@ -934,6 +1026,28 @@ class YoloDepthGap(Node):
             if tempo_atual - self.tempo_inicio_estado > 2.5:
                 self.parar()
                 self.estado = 'NAVEGANDO'
+
+        elif self.estado == 'VARRENDO_LADOS':
+            # Modo 180: 90 graus para a direita, depois até 90 graus para a esquerda
+            self.registrar_gap_varredura(perfil_semantico, larg)
+            if self.fase_varredura == 1:
+                if self.giro_varredura > -self.ANGULO_LADO:
+                    self.publicar_cmd(0.0, 0.0, -self.WZ_VARREDURA)
+                    return
+                self.fase_varredura = 2
+            if self.giro_varredura < self.ANGULO_LADO:
+                self.publicar_cmd(0.0, 0.0, self.WZ_VARREDURA)
+                return
+
+            self.parar()
+            if self.alvo_yaw is not None:
+                self.get_logger().info(
+                    f"Melhor gap em ±90° (score={self.melhor_gap_score:.3f}). Alinhando..."
+                )
+                self.estado = 'ALINHANDO_GAP'
+            else:
+                self.get_logger().warn("[SEM GAP em ±90°] Varredura de 360° (último recurso)...")
+                self.iniciar_varredura('VARRENDO_360', 1.0)
 
         elif self.estado == 'VARRENDO_360':
             self.registrar_gap_varredura(perfil_semantico, larg)
@@ -1096,6 +1210,13 @@ def main(args=None):
     parser.add_argument('--log-dir', type=str, default=None,
                         help='Pasta dos resultados (padrão: resultados/<data-hora>_yolo)')
     parser.add_argument('--sem-log', action='store_true', help='Não grava CSVs nem frames')
+    parser.add_argument('--varredura', type=int, choices=[360, 180], default=360,
+                        help='Sem saída: 360 = gira uma volta inteira (padrão); 180 = usa um gap '
+                             'lembrado ou gira 90° para cada lado, e só gira 360° se não achar nada')
+    parser.add_argument('--memoria-s', type=float, default=5.0,
+                        help='Modo 180: idade máxima de um gap lembrado (s)')
+    parser.add_argument('--memoria-m', type=float, default=0.5,
+                        help='Modo 180: distância máxima entre o robô e onde o gap foi visto (m)')
     parser.add_argument('--hz-anotada', type=float, default=10.0,
                         help='Taxa máxima de publicação de /yolo/annotated (Hz)')
     cli_args, ros_args = parser.parse_known_args(sys.argv[1:])
@@ -1116,6 +1237,9 @@ def main(args=None):
         todas_classes=cli_args.todas_classes,
         log_dir=log_dir,
         hz_anotada=cli_args.hz_anotada,
+        varredura=cli_args.varredura,
+        memoria_s=cli_args.memoria_s,
+        memoria_m=cli_args.memoria_m,
     )
     try:
         rclpy.spin(node)

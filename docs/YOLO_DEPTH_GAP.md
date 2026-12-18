@@ -261,3 +261,20 @@ robô físico usa outra lógica).
 Consequência nos dados: a coluna `angulo_graus` do `deteccoes.csv` mudou de sinal. Execuções com
 `"angulo_positivo": "esquerda"` no `metadados.json` usam o sinal novo; as anteriores (como
 `resultados/20261209_151622_yolo`) estão com o sinal invertido.
+
+### 8.3. Obstáculos pela altura do chão (`--perfil altura`, padrão)
+Na execução de 17/12 (`resultados/20261217_225010_yolo`) o robô ficou preso no pé da `pessoa`: o
+perfil antigo só lia a faixa do meio da imagem (linhas de 35% a 65%; frontal de 25% a 75%), e o pé
+fica nas linhas de baixo. O "Frontal P5 = 0,83 m" que aparecia no log era o próprio chão na linha
+75% da imagem (câmera a 0,16 m), por isso o valor não mudava com o robô preso.
+
+Agora, como no `gap_phase35.py` do robô físico, cada pixel vira um ponto 3D e é obstáculo se estiver
+entre `--obst-h-min` (0,04 m) e `--obst-h-max` (0,50 m) acima do chão, em qualquer linha. O perfil
+de cada coluna é o obstáculo mais próximo, e a distância frontal é o obstáculo mais próximo no
+corredor da largura do robô (0,22 m + 0,05 m de cada lado). A altura da câmera vem do `tigo.sdf`
+(0,041 + 0,12 ≈ 0,16 m, `--cam-altura`); o log `[STATUS]` mostra a altura estimada do chão, que
+deve ficar perto de 0. Numa cena sintética (chão, parede a 3 m e um pé de 8 cm a 0,35 m), o método
+antigo marcava 0,83 m com e sem o pé; o novo marca 0,35 m com o pé e 3,00 m sem ele.
+
+`--perfil faixa` usa o método anterior, para reproduzir as execuções antigas. O modo usado fica em
+`metadados.json` (`perfil`).

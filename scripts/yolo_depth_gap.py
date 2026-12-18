@@ -27,6 +27,12 @@ Opção --varredura 180: quando o robô fica sem saída, em vez de girar 360 gra
      (estado VARRENDO_LADOS);
   3. só se não achar nada faz a varredura de 360 graus.
 
+Perfil de obstáculos por altura do chão (padrão, --perfil altura), como no gap_phase35.py do
+robô físico: cada pixel de profundidade vira um ponto 3D e é obstáculo se estiver entre
+--obst-h-min e --obst-h-max acima do chão, em qualquer linha da imagem. Assim obstáculos baixos
+(pé de pessoa, pé de cadeira) entram no perfil. --perfil faixa usa o método anterior (só a faixa
+horizontal do meio da imagem), para reproduzir as execuções antigas.
+
 Tópicos ROS 2:
   - Profundidade: /ascamera_hp60c/camera_publisher/depth0/image_raw (sensor_msgs/Image)
   - RGB:          /ascamera_hp60c/camera_publisher/rgb0/image_raw (sensor_msgs/Image)
@@ -265,7 +271,8 @@ class RegistradorResultados:
 class YoloDepthGap(Node):
     def __init__(self, model_name='yolov8n.pt', conf_thresh=0.35, show_gui=False,
                  imgsz=320, fov_graus=60.0, todas_classes=False, log_dir=None, hz_anotada=10.0,
-                 varredura=360, memoria_s=5.0, memoria_m=0.5):
+                 varredura=360, memoria_s=5.0, memoria_m=0.5,
+                 perfil='altura', cam_altura=0.16, obst_h_min=0.04, obst_h_max=0.50):
         super().__init__('yolo_depth_gap')
 
         self.depth_topic = '/ascamera_hp60c/camera_publisher/depth0/image_raw'
@@ -351,6 +358,16 @@ class YoloDepthGap(Node):
         self.MEMORIA_DIST_M       = memoria_m           # distância máxima de onde foi visto (m)
         self.ANGULO_BLOQUEIO      = math.radians(20.0)  # ignora gaps na direção em que travou
 
+        # Perfil de obstáculos (ver --perfil)
+        self.MODO_PERFIL          = perfil               # 'altura' ou 'faixa'
+        self.CAM_ALTURA           = cam_altura           # m, câmera até o chão (tigo.sdf: 0,041 + 0,12)
+        self.H_MIN                = obst_h_min           # m: abaixo disso é chão
+        self.H_MAX                = obst_h_max           # m: acima disso o robô passa por baixo
+        self.ROBO_LARGURA         = 0.22                 # m (caixa de colisão do tigo.sdf)
+        self.MARGEM_LATERAL       = 0.05                 # m de folga de cada lado no corredor frontal
+        self.ALCANCE_LIVRE        = 10.0                 # m: coluna sem obstáculo vale isso
+        self.altura_chao_est      = None
+
         # --- ESTADO ---
         self.estado               = 'NAVEGANDO'
         self.tempo_inicio_estado  = time.time()
@@ -408,6 +425,10 @@ class YoloDepthGap(Node):
                 # deteccoes.csv (angulo_graus): positivo = à esquerda do robô. Execuções
                 # anteriores a 17/12/2026 (sem esta chave) gravaram o sinal invertido.
                 'angulo_positivo': 'esquerda',
+                'perfil': self.MODO_PERFIL,
+                'cam_altura_m': self.CAM_ALTURA,
+                'obst_h_min_m': self.H_MIN,
+                'obst_h_max_m': self.H_MAX,
             })
             self.get_logger().info(f"[LOG] Registrando resultados em: {log_dir}")
 
@@ -819,6 +840,65 @@ class YoloDepthGap(Node):
         return max(validos, key=lambda g: g['score'])
 
     # ------------------------------------------------------------------
+    # Perfil de obstáculos (profundidade -> distância por coluna)
+    # ------------------------------------------------------------------
+    def perfil_por_faixa(self, depth_array):
+        """Método anterior: só a faixa horizontal do meio da imagem (--perfil faixa)."""
+        alt, larg = depth_array.shape
+        centro_x = larg // 2
+        # 1. Medição frontal central de segurança
+        y_inicio = int(alt * 0.25)
+        y_fim    = int(alt * 0.75)
+        x_inicio = max(0, int(centro_x - larg * 0.20))
+        x_fim    = min(larg, int(centro_x + larg * 0.20))
+        faixa_frontal = depth_array[y_inicio:y_fim, x_inicio:x_fim]
+        frontal_valido = faixa_frontal[(faixa_frontal > 0.08) & (faixa_frontal <= 10.0)]
+        dist_frontal = float(np.percentile(frontal_valido, 5)) if frontal_valido.size else None
+
+        # 2. Perfil de profundidade geométrico
+        faixa_central = depth_array[int(alt * 0.35):int(alt * 0.65), :]
+        coluna_valida = (faixa_central > 0.08) & (faixa_central <= 10.0)
+        contagem_colunas = np.sum(coluna_valida, axis=0)
+        profundidades_ordenadas = np.sort(np.where(coluna_valida, faixa_central, np.inf), axis=0)
+        indices_p10 = np.maximum(np.ceil(contagem_colunas * 0.1).astype(int) - 1, 0)
+        perfil = profundidades_ordenadas[indices_p10, np.arange(larg)]
+        perfil[contagem_colunas == 0] = 0.0
+        return dist_frontal, perfil
+
+    def perfil_por_altura(self, depth_array):
+        """Obstáculos pela altura em relação ao chão (mesmo método do gap_phase35.py físico).
+
+        Retorna (dist_frontal, perfil): dist_frontal é o obstáculo mais próximo no corredor da
+        largura do robô; perfil[coluna] é o obstáculo mais próximo naquela coluna (m à frente).
+        """
+        alt, larg = depth_array.shape
+        # Câmera ideal do Gazebo: pixels quadrados, centro óptico no meio da imagem.
+        fx = (larg / 2.0) / math.tan(self.FOV_H / 2.0)
+        u_n = ((np.arange(larg, dtype=np.float32) - larg / 2.0) / fx)[np.newaxis, :]
+        v_n = ((np.arange(alt, dtype=np.float32) - alt / 2.0) / fx)[:, np.newaxis]
+
+        Z = depth_array                       # m à frente (câmera nivelada)
+        valido = (Z > 0.08) & (Z < 9.9)
+        X = u_n * Z                           # m para a direita
+        altura = self.CAM_ALTURA - v_n * Z    # m acima do chão (Y da imagem cresce para baixo)
+        obst = valido & (altura > self.H_MIN) & (altura < self.H_MAX)
+
+        # Altura do chão estimada nas linhas de baixo (deve dar ~0; confere a CAM_ALTURA)
+        baixo = valido[int(alt * 0.85):, :]
+        if np.count_nonzero(baixo) > 50:
+            self.altura_chao_est = float(np.median(altura[int(alt * 0.85):, :][baixo]))
+
+        with np.errstate(all='ignore'):
+            perfil = np.min(np.where(obst, Z, np.inf), axis=0)
+        perfil = np.where(np.isfinite(perfil), perfil, self.ALCANCE_LIVRE).astype(np.float32)
+        # Coluna sem nenhuma leitura válida (ex.: algo colado na lente): trata como bloqueada.
+        perfil[np.sum(valido, axis=0) == 0] = 0.0
+
+        no_corredor = obst & (np.abs(X) < self.ROBO_LARGURA / 2.0 + self.MARGEM_LATERAL)
+        dist_frontal = float(np.min(Z[no_corredor])) if np.any(no_corredor) else self.ALCANCE_LIVRE
+        return dist_frontal, perfil
+
+    # ------------------------------------------------------------------
     # Loop Principal (Image Callback)
     # ------------------------------------------------------------------
     def image_callback(self, msg):
@@ -852,23 +932,10 @@ class YoloDepthGap(Node):
         centro_x = larg // 2
         tempo_atual = time.time()
 
-        # 1. Medição frontal central de segurança
-        y_inicio = int(alt * 0.25)
-        y_fim    = int(alt * 0.75)
-        x_inicio = max(0, int(centro_x - larg * 0.20))
-        x_fim    = min(larg, int(centro_x + larg * 0.20))
-        faixa_frontal = depth_array[y_inicio:y_fim, x_inicio:x_fim]
-        frontal_valido = faixa_frontal[(faixa_frontal > 0.08) & (faixa_frontal <= 10.0)]
-        dist_frontal = float(np.percentile(frontal_valido, 5)) if frontal_valido.size else None
-
-        # 2. Perfil de profundidade geométrico
-        faixa_central = depth_array[int(alt * 0.35):int(alt * 0.65), :]
-        coluna_valida = (faixa_central > 0.08) & (faixa_central <= 10.0)
-        contagem_colunas = np.sum(coluna_valida, axis=0)
-        profundidades_ordenadas = np.sort(np.where(coluna_valida, faixa_central, np.inf), axis=0)
-        indices_p10 = np.maximum(np.ceil(contagem_colunas * 0.1).astype(int) - 1, 0)
-        perfil = profundidades_ordenadas[indices_p10, np.arange(larg)]
-        perfil[contagem_colunas == 0] = 0.0
+        if self.MODO_PERFIL == 'altura':
+            dist_frontal, perfil = self.perfil_por_altura(depth_array)
+        else:
+            dist_frontal, perfil = self.perfil_por_faixa(depth_array)
 
         # 3. Leitura instantânea e assíncrona das detecções YOLO (zero latência)
         with self.yolo_lock:
@@ -884,9 +951,16 @@ class YoloDepthGap(Node):
         if tempo_atual - self.ultimo_diagnostico > 1.0:
             dist_str = f"{dist_frontal:.2f}m" if dist_frontal is not None else "N/A"
             yolo_str = f"YOLO: {len(objetos)} objs" if self.detector.ativo else "YOLO: Desativado"
-            self.get_logger().info(
-                f"[STATUS] Estado={self.estado} | Frontal P5={dist_str} | {yolo_str}"
-            )
+            if self.MODO_PERFIL == 'altura':
+                chao_str = ("" if self.altura_chao_est is None
+                            else f" | chão a {self.altura_chao_est * 100:+.1f} cm (ideal ~0)")
+                self.get_logger().info(
+                    f"[STATUS] Estado={self.estado} | Frontal={dist_str} | {yolo_str}{chao_str}"
+                )
+            else:
+                self.get_logger().info(
+                    f"[STATUS] Estado={self.estado} | Frontal P5={dist_str} | {yolo_str}"
+                )
             self.ultimo_diagnostico = tempo_atual
 
         self.gap_escolhido = None
@@ -1217,6 +1291,15 @@ def main(args=None):
                         help='Modo 180: idade máxima de um gap lembrado (s)')
     parser.add_argument('--memoria-m', type=float, default=0.5,
                         help='Modo 180: distância máxima entre o robô e onde o gap foi visto (m)')
+    parser.add_argument('--perfil', choices=['altura', 'faixa'], default='altura',
+                        help='altura = obstáculo pela altura do chão em toda a imagem (padrão); '
+                             'faixa = método anterior, só a faixa do meio da imagem')
+    parser.add_argument('--cam-altura', type=float, default=0.16,
+                        help='Altura da câmera ao chão (m) no modo --perfil altura')
+    parser.add_argument('--obst-h-min', type=float, default=0.04,
+                        help='Abaixo desta altura (m) o ponto é chão')
+    parser.add_argument('--obst-h-max', type=float, default=0.50,
+                        help='Acima desta altura (m) o robô passa por baixo')
     parser.add_argument('--hz-anotada', type=float, default=10.0,
                         help='Taxa máxima de publicação de /yolo/annotated (Hz)')
     cli_args, ros_args = parser.parse_known_args(sys.argv[1:])
@@ -1240,6 +1323,10 @@ def main(args=None):
         varredura=cli_args.varredura,
         memoria_s=cli_args.memoria_s,
         memoria_m=cli_args.memoria_m,
+        perfil=cli_args.perfil,
+        cam_altura=cli_args.cam_altura,
+        obst_h_min=cli_args.obst_h_min,
+        obst_h_max=cli_args.obst_h_max,
     )
     try:
         rclpy.spin(node)
